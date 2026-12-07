@@ -1,0 +1,1637 @@
+// World of Ascension server list
+//
+// Polls the server directory, caches the result, and serves:
+//   Public:  GET /                  HTML list of online servers
+//            GET /api/servers       JSON list of online servers
+//            GET /healthz
+//   Admin:   GET /admin             HTML dashboard (all servers, add/delete)
+//            GET /api/admin/servers full JSON incl. offline and raw upstream data
+//            POST /api/admin/refresh
+//            POST /admin/add | /admin/delete     (writes to the directory; needs DIRECTORY_TOKEN)
+//            POST /api/admin/add (JSON or form) | /api/admin/delete (id)
+//
+// Admin auth: sign in on the website (/admin/login). First run: create the admin password at
+// /admin/setup (only allowed from the same computer). API clients can send "Authorization: Bearer <password>".
+//
+// Env:
+//   ADMIN_FILE      default admin.json (stores the admin password hash and, if you tick "remember", the directory token)
+//   ADMIN_TOKEN     optional: fixed admin password from the environment (disables the first-run setup page)
+//   PORT            default 8888
+//   DIRECTORY_URL   default https://world-of-ascension-server.judsonbc.workers.dev
+//   SERVERS_PATH    default auto (probes common list paths); or set an exact path like /servers
+//   DIRECTORY_TOKEN write token for the directory; enables Add/Delete (also accepted as UPSTREAM_TOKEN)
+//   REFRESH_EVERY   default 15s
+//   STALE_AFTER     default 2m  (used only if servers report a last-seen timestamp)
+//   TRUST_PROXY     true behind a reverse proxy (default true on Render): the client IP for login rate limiting comes from X-Forwarded-For
+//   PROBE_STATUS    default true: ask every listed game server for GET /api/status (live players, version, reachable). Set false to trust the directory only
+//   PROBE_TIMEOUT   default 3s per server
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html/template"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// ---------- config ----------
+
+type Config struct {
+	Port          string
+	DirectoryURL  string
+	ServersPath   string
+	UpstreamToken string
+	AdminToken    string
+	AdminFile     string
+	Refresh       time.Duration
+	StaleAfter    time.Duration
+	ProbeStatus   bool
+	ProbeTimeout  time.Duration
+}
+
+func env(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+func envDur(key string, def time.Duration) time.Duration {
+	if v := os.Getenv(key); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
+		log.Printf("invalid %s=%q, using %s", key, v, def)
+	}
+	return def
+}
+
+func envBool(key string, def bool) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	}
+	return def
+}
+
+func loadConfig() Config {
+	upstream := os.Getenv("UPSTREAM_TOKEN")
+	if upstream == "" {
+		upstream = os.Getenv("DIRECTORY_TOKEN")
+	}
+	return Config{
+		Port:          env("PORT", "8888"),
+		DirectoryURL:  strings.TrimRight(env("DIRECTORY_URL", "https://world-of-ascension-server.judsonbc.workers.dev"), "/"),
+		ServersPath:   env("SERVERS_PATH", "auto"),
+		UpstreamToken: upstream,
+		AdminToken:    os.Getenv("ADMIN_TOKEN"),
+		AdminFile:     env("ADMIN_FILE", "admin.json"),
+		Refresh:       envDur("REFRESH_EVERY", 15*time.Second),
+		StaleAfter:    envDur("STALE_AFTER", 2*time.Minute),
+		ProbeStatus:   !strings.EqualFold(env("PROBE_STATUS", "true"), "false") && env("PROBE_STATUS", "true") != "0",
+		ProbeTimeout:  envDur("PROBE_TIMEOUT", 3*time.Second),
+	}
+}
+
+// ---------- model ----------
+
+// Server is a normalized view of one directory entry. The upstream schema is
+// unknown, so Raw keeps the original object and normalize() maps common field names.
+type Server struct {
+	ID         string
+	Name       string
+	Address    string
+	Players    int // -1 = unknown
+	MaxPlayers int // -1 = unknown
+	Version    string
+	Region     string
+	Online     bool
+	LastSeen   string
+	ProbeErr   string // why the last /api/status check failed (empty when it worked or was not tried)
+	Live       bool // true when the game server itself answered GET /api/status (players / version are then live, not from the directory)
+	Raw        map[string]any
+}
+
+// AddressURL turns the address into a clickable http(s) link ("" if it cannot be one).
+func (s Server) AddressURL() string {
+	a := strings.TrimSpace(s.Address)
+	if a == "" {
+		return ""
+	}
+	low := strings.ToLower(a)
+	switch {
+	case strings.HasPrefix(low, "http://"), strings.HasPrefix(low, "https://"):
+		return a
+	case strings.Contains(a, "://"):
+		return ""
+	}
+	if h, p, err := net.SplitHostPort(a); err == nil {
+		switch p {
+		case "443":
+			return "https://" + h
+		case "80":
+			return "http://" + h
+		}
+	}
+	return "http://" + a
+}
+
+// AddressShown is the address without scheme, path or port, for display only (links and probes still use the full Address).
+func (s Server) AddressShown() string {
+	a := strings.TrimSpace(s.Address)
+	if i := strings.Index(a, "://"); i >= 0 {
+		a = a[i+3:]
+	}
+	if i := strings.IndexAny(a, "/?#"); i >= 0 {
+		a = a[:i]
+	}
+	if h, _, err := net.SplitHostPort(a); err == nil {
+		return h
+	}
+	return a
+}
+
+func (s Server) PlayersLabel() string {
+	switch {
+	case s.Players < 0:
+		return "—"
+	case s.MaxPlayers > 0:
+		return fmt.Sprintf("%d / %d", s.Players, s.MaxPlayers)
+	default:
+		return strconv.Itoa(s.Players)
+	}
+}
+
+type publicServer struct {
+	Name       string `json:"name"`
+	Online     bool   `json:"online"`
+	Address    string `json:"address,omitempty"`
+	Players    *int   `json:"players,omitempty"`
+	MaxPlayers *int   `json:"maxPlayers,omitempty"`
+	Version    string `json:"version,omitempty"`
+	Region     string `json:"region,omitempty"`
+}
+
+func (s Server) public() publicServer {
+	p := publicServer{Name: s.Name, Online: s.Online, Address: s.Address, Version: s.Version, Region: s.Region}
+	if s.Players >= 0 {
+		v := s.Players
+		p.Players = &v
+	}
+	if s.MaxPlayers >= 0 {
+		v := s.MaxPlayers
+		p.MaxPlayers = &v
+	}
+	return p
+}
+
+// ---------- normalization helpers ----------
+
+func pick(m map[string]any, keys ...string) any {
+	for _, k := range keys {
+		if v, ok := m[k]; ok && v != nil {
+			return v
+		}
+	}
+	return nil
+}
+
+func str(v any) string {
+	switch t := v.(type) {
+	case string:
+		return strings.TrimSpace(t)
+	case float64:
+		return strconv.FormatFloat(t, 'f', -1, 64)
+	}
+	return ""
+}
+
+func num(v any) (int, bool) {
+	switch t := v.(type) {
+	case float64:
+		return int(t), true
+	case string:
+		n, err := strconv.Atoi(strings.TrimSpace(t))
+		return n, err == nil
+	case []any:
+		return len(t), true // e.g. a list of connected players
+	}
+	return 0, false
+}
+
+func parseTime(v any) (time.Time, bool) {
+	switch t := v.(type) {
+	case string:
+		for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+			if tm, err := time.Parse(layout, t); err == nil {
+				return tm, true
+			}
+		}
+	case float64:
+		if t > 1e12 {
+			return time.UnixMilli(int64(t)), true
+		}
+		if t > 0 {
+			return time.Unix(int64(t), 0), true
+		}
+	}
+	return time.Time{}, false
+}
+
+func normalize(m map[string]any, now time.Time, stale time.Duration) Server {
+	s := Server{Raw: m, Players: -1, MaxPlayers: -1, Online: true}
+
+	s.Name = str(pick(m, "name", "serverName", "server_name", "title", "hostname"))
+	addr := str(pick(m, "address", "host", "ip", "url"))
+	if port := str(pick(m, "port")); port != "" && addr != "" && !strings.Contains(addr, ":") {
+		addr += ":" + port
+	}
+	s.Address = addr
+	if n, ok := num(pick(m, "players", "playerCount", "player_count", "onlinePlayers", "online_players", "currentPlayers")); ok {
+		s.Players = n
+	}
+	if n, ok := num(pick(m, "maxPlayers", "max_players", "capacity", "slots")); ok {
+		s.MaxPlayers = n
+	}
+	s.Version = str(pick(m, "version", "gameVersion", "game_version"))
+	s.Region = str(pick(m, "region", "location"))
+
+	if s.Name == "" {
+		s.Name = s.Address
+	}
+	if s.Name == "" {
+		s.Name = "(unnamed)"
+	}
+	s.ID = str(pick(m, "roomId", "room_id", "RoomID", "id", "serverId", "server_id", "uuid"))
+	if s.ID == "" {
+		s.ID = s.Name + "|" + s.Address
+	}
+
+	seen, haveSeen := parseTime(pick(m, "lastSeen", "last_seen", "lastHeartbeat", "last_heartbeat", "heartbeat", "updatedAt", "updated_at"))
+	if haveSeen {
+		s.LastSeen = seen.UTC().Format(time.RFC3339)
+	}
+
+	switch v := pick(m, "online", "isOnline", "is_online").(type) {
+	case bool:
+		s.Online = v
+	default:
+		if st := strings.ToLower(str(pick(m, "status", "state"))); st != "" {
+			switch st {
+			case "online", "ok", "up", "running", "active", "ready":
+				s.Online = true
+			default:
+				s.Online = false
+			}
+		} else if haveSeen {
+			s.Online = now.Sub(seen) <= stale
+		}
+	}
+	return s
+}
+
+// extractItems accepts [..], {"servers":[..]}, {"data":[..]}, or {"id1":{..},"id2":{..}}.
+func extractItems(payload any) ([]map[string]any, error) {
+	var list []any
+	switch t := payload.(type) {
+	case []any:
+		list = t
+	case map[string]any:
+		found := false
+		for _, k := range []string{"servers", "data", "items", "results"} {
+			if arr, ok := t[k].([]any); ok {
+				list, found = arr, true
+				break
+			}
+		}
+		if !found {
+			for _, v := range t {
+				if _, ok := v.(map[string]any); ok {
+					list = append(list, v)
+				}
+			}
+			if len(list) == 0 {
+				return nil, errors.New("unrecognized response shape (no server list found)")
+			}
+		}
+	default:
+		return nil, errors.New("unrecognized response shape")
+	}
+	out := make([]map[string]any, 0, len(list))
+	for _, it := range list {
+		if m, ok := it.(map[string]any); ok {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+// ---------- live status probe ----------
+
+// statusReply is what a game server answers on GET /api/status (see directory.go in the game).
+type statusReply struct {
+	Game       string `json:"game"`
+	Name       string `json:"name"`
+	Version    string `json:"version"`
+	Players    *int   `json:"players"`
+	MaxPlayers *int   `json:"maxPlayers"`
+}
+
+// noRedirectClient never follows redirects: a listed address must not be able to bounce this server to somewhere else.
+func noRedirectClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:       timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
+// probeServer asks one listed game server for its live status. On success the server is marked Online and Live, and
+// players / max players / version come from the game itself. On failure the directory's own answer is left untouched
+// (a LAN-only address is simply not reachable from here, which does not mean the server is down).
+func probeServer(ctx context.Context, c *http.Client, sv *Server) {
+	a := strings.TrimSpace(sv.Address)
+	if a == "" {
+		return
+	}
+	var bases []string
+	if strings.Contains(a, "://") {
+		if u := sv.AddressURL(); u != "" {
+			bases = []string{strings.TrimRight(u, "/")}
+		}
+	} else {
+		bases = []string{"http://" + a, "https://" + a}
+		// a hosted server (https) answers on its normal port, not on the port the directory lists
+		if h, _, err := net.SplitHostPort(a); err == nil {
+			bases = append(bases, "http://"+h, "https://"+h)
+		}
+	}
+	var lastErr string
+	for _, base := range bases {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/status", nil)
+		if err != nil {
+			continue
+		}
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", "woa-server-list/1.0")
+		resp, err := c.Do(req)
+		if err != nil {
+			lastErr = err.Error()
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Sprintf("%s/api/status returned HTTP %d (is the game server updated to the version with /api/status?)", base, resp.StatusCode)
+			continue
+		}
+		var st statusReply
+		if json.Unmarshal(body, &st) != nil || st.Game != "World of Ascension" {
+			lastErr = base + "/api/status answered, but not like a World of Ascension server"
+			continue
+		}
+		sv.Online, sv.Live, sv.ProbeErr = true, true, ""
+		if st.Players != nil {
+			sv.Players = *st.Players
+		}
+		if st.MaxPlayers != nil && *st.MaxPlayers > 0 {
+			sv.MaxPlayers = *st.MaxPlayers
+		}
+		if st.Version != "" {
+			sv.Version = st.Version
+		}
+		return
+	}
+	sv.ProbeErr = lastErr
+}
+
+// probeAll probes every server at the same time and waits (bounded by the per-probe timeout).
+func probeAll(ctx context.Context, timeout time.Duration, list []Server) {
+	c := noRedirectClient(timeout)
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 16)
+	for i := range list {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(sv *Server) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			pctx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			probeServer(pctx, c, sv)
+		}(&list[i])
+	}
+	wg.Wait()
+}
+
+// ---------- store ----------
+
+type Store struct {
+	cfg    Config
+	client *http.Client
+
+	mu          sync.RWMutex
+	servers     []Server
+	lastRefresh time.Time
+	lastError   string
+	foundPath   string
+	writeToken  string
+	pendAdd     map[string]pendingAdd  // roomId -> server just added; shown until the directory list contains it
+	pendDel     map[string]time.Time   // roomId -> when deleted; hidden until the directory list drops it
+}
+
+func NewStore(cfg Config) *Store {
+	s := &Store{
+		cfg:    cfg,
+		client: &http.Client{Timeout: 10 * time.Second},
+		pendAdd: map[string]pendingAdd{},
+		pendDel: map[string]time.Time{},
+		writeToken: cfg.UpstreamToken,
+	}
+	return s
+}
+
+type pendingAdd struct {
+	raw map[string]any
+	at  time.Time
+}
+
+const pendingTTL = 3 * time.Minute
+
+// applyPending makes a fresh Add or Delete visible at once, even while the directory still returns its old list.
+func (s *Store) applyPending(items []map[string]any) []map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	ids := map[string]bool{}
+	out := items[:0:0]
+	for _, m := range items {
+		id := str(pick(m, "roomId", "room_id", "RoomID", "id"))
+		ids[id] = true
+		if at, ok := s.pendDel[id]; ok && id != "" {
+			if now.Sub(at) < pendingTTL {
+				continue // deleted a moment ago, the directory may still list it
+			}
+			delete(s.pendDel, id)
+		}
+		if _, ok := s.pendAdd[id]; ok {
+			delete(s.pendAdd, id) // the directory has it now
+		}
+		out = append(out, m)
+	}
+	for id, at := range s.pendDel {
+		if !ids[id] || now.Sub(at) >= pendingTTL {
+			delete(s.pendDel, id) // gone from the directory (or too old): stop tracking
+		}
+	}
+	for id, pa := range s.pendAdd {
+		if now.Sub(pa.at) >= pendingTTL {
+			delete(s.pendAdd, id)
+			continue
+		}
+		out = append(out, pa.raw)
+	}
+	return out
+}
+
+// candidatePaths are tried in order when SERVERS_PATH=auto.
+var candidatePaths = []string{
+	"/servers", "/list", "/api/servers", "/api/list", "/rooms", "/api/rooms",
+	"/directory", "/api/directory", "/browse", "/v1/servers", "/servers.json",
+}
+
+func (s *Store) fetchPath(ctx context.Context, path string) ([]map[string]any, error) {
+	u := s.cfg.DirectoryURL + "/" + strings.TrimLeft(path, "/") + "?_=" + strconv.FormatInt(time.Now().UnixNano(), 36) // cache-buster: edge caches must not serve an old list
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Cache-Control", "no-cache")
+	req.Header.Set("Pragma", "no-cache")
+	req.Header.Set("User-Agent", "woa-server-list/1.0")
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s returned HTTP %d", path, resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 5<<20))
+	if err != nil {
+		return nil, err
+	}
+	var payload any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("%s: invalid JSON: %w", path, err)
+	}
+	items, err := extractItems(payload)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return items, nil
+}
+
+func (s *Store) Refresh(ctx context.Context) error {
+	var items []map[string]any
+	var err error
+
+	if !strings.EqualFold(s.cfg.ServersPath, "auto") {
+		items, err = s.fetchPath(ctx, s.cfg.ServersPath)
+	} else {
+		s.mu.RLock()
+		known := s.foundPath
+		s.mu.RUnlock()
+
+		if known != "" {
+			items, err = s.fetchPath(ctx, known)
+			if err != nil {
+				s.mu.Lock()
+				s.foundPath = ""
+				s.mu.Unlock()
+			}
+		} else {
+			var tried []string
+			for _, p := range candidatePaths {
+				it, e := s.fetchPath(ctx, p)
+				if e == nil {
+					items, err = it, nil
+					s.mu.Lock()
+					s.foundPath = p
+					s.mu.Unlock()
+					log.Printf("found directory list endpoint: %s", p)
+					break
+				}
+				tried = append(tried, e.Error())
+				err = e
+			}
+			if err != nil {
+				err = fmt.Errorf("no list endpoint found; tried: %s", strings.Join(tried, "; "))
+			}
+		}
+	}
+	if err != nil {
+		return s.fail(err)
+	}
+
+	items = s.applyPending(items)
+	now := time.Now()
+	list := make([]Server, 0, len(items))
+	for _, m := range items {
+		list = append(list, normalize(m, now, s.cfg.StaleAfter))
+	}
+	if s.cfg.ProbeStatus {
+		probeAll(ctx, s.cfg.ProbeTimeout, list)
+	}
+	sort.SliceStable(list, func(i, j int) bool {
+		return strings.ToLower(list[i].Name) < strings.ToLower(list[j].Name)
+	})
+
+	s.mu.Lock()
+	s.servers = list
+	s.lastRefresh = now
+	s.lastError = ""
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Store) fail(err error) error {
+	s.mu.Lock()
+	s.lastError = err.Error()
+	s.mu.Unlock()
+	log.Printf("refresh failed: %v", err)
+	return err
+}
+
+func (s *Store) Run(ctx context.Context) {
+	_ = s.Refresh(ctx)
+	t := time.NewTicker(s.cfg.Refresh)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			_ = s.Refresh(ctx)
+		}
+	}
+}
+
+// Snapshot returns a copy of all servers.
+func (s *Store) Snapshot() (all []Server, updated time.Time, lastErr string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	all = make([]Server, len(s.servers))
+	for i, sv := range s.servers {
+		all[i] = sv
+	}
+	return all, s.lastRefresh, s.lastError
+}
+
+func (s *Store) PublicList() ([]Server, time.Time) {
+	all, updated, _ := s.Snapshot()
+	sort.SliceStable(all, func(i, j int) bool { return all[i].Online && !all[j].Online })
+	return all, updated
+}
+
+// ---------- directory writes (add / delete) ----------
+
+type NewServer struct {
+	RoomID     string
+	Name       string
+	Region     string
+	Host       string
+	Port       int
+	MaxPlayers int
+}
+
+func snippet(b []byte) string {
+	t := strings.TrimSpace(string(b))
+	if len(t) > 200 {
+		t = t[:200] + "..."
+	}
+	return t
+}
+
+func (s *Store) SetWriteToken(t string) {
+	s.mu.Lock()
+	s.writeToken = t
+	s.mu.Unlock()
+}
+
+func (s *Store) writeTokenValue() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.writeToken
+}
+
+func (s *Store) WritesEnabled() bool { return s.writeTokenValue() != "" }
+
+func (s *Store) write(ctx context.Context, method, path string, body any) error {
+	tok := s.writeTokenValue()
+	if tok == "" {
+		return errors.New("writes disabled: no directory token set")
+	}
+	var rdr io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		rdr = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, s.cfg.DirectoryURL+path, rdr)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "woa-server-list/1.0")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	switch {
+	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+		return nil
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		return fmt.Errorf("directory rejected the token (HTTP %d)", resp.StatusCode)
+	default:
+		return fmt.Errorf("directory returned HTTP %d: %s", resp.StatusCode, snippet(data))
+	}
+}
+
+func (s *Store) AddServer(ctx context.Context, n NewServer) error {
+	body := map[string]any{
+		"roomId":     n.RoomID,
+		"name":       n.Name,
+		"region":     n.Region,
+		"host":       n.Host,
+		"port":       n.Port,
+		"maxPlayers": n.MaxPlayers,
+	}
+	if err := s.write(ctx, http.MethodPost, "/directory", body); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	delete(s.pendDel, n.RoomID)
+	raw := map[string]any{} // numbers as float64, exactly like JSON from the directory, so normalize() reads them the same way
+	for k, v := range body {
+		raw[k] = v
+	}
+	raw["port"], raw["maxPlayers"] = float64(n.Port), float64(n.MaxPlayers)
+	s.pendAdd[n.RoomID] = pendingAdd{raw: raw, at: time.Now()}
+	s.mu.Unlock()
+	_ = s.Refresh(ctx)
+	return nil
+}
+
+func (s *Store) DeleteServer(ctx context.Context, roomID string) error {
+	if err := s.write(ctx, http.MethodDelete, "/directory/"+url.PathEscape(roomID), nil); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	delete(s.pendAdd, roomID)
+	s.pendDel[roomID] = time.Now()
+	s.mu.Unlock()
+	_ = s.Refresh(ctx)
+	return nil
+}
+
+// roomIDFor finds the directory room ID for a listed server's internal ID.
+func (s *Store) roomIDFor(id string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, sv := range s.servers {
+		if sv.ID == id {
+			room := str(pick(sv.Raw, "roomId", "room_id", "RoomID", "id"))
+			return room, room != ""
+		}
+	}
+	return "", false
+}
+
+// ---------- templates ----------
+
+var authTmpl = template.Must(template.New("auth").Parse(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WoA Admin</title>
+<style>
+ body{font-family:system-ui,sans-serif;max-width:380px;margin:12vh auto;padding:0 1rem;background:#0f1117;color:#e6e6e6}
+ .sub{color:#8b93a7} .err{background:#3a1d1d;border:1px solid #7a2e2e;padding:.6rem;border-radius:6px}
+ input{width:100%;box-sizing:border-box;margin:.35rem 0 .8rem;background:#1a1f2e;color:#e6e6e6;border:1px solid #343b52;border-radius:6px;padding:.55rem}
+ button{width:100%;background:#2b5cd6;color:#fff;border:0;border-radius:6px;padding:.6rem;cursor:pointer;font-size:1rem}
+</style></head><body>
+<h1>World of Ascension</h1>
+{{if eq .Mode "blocked"}}
+<p class="err">The admin password has not been created yet.</p>
+<p class="sub">For safety it can only be created from the computer running this server. Open this page there at http://localhost, or start the server with an ADMIN_TOKEN environment variable.</p>
+{{else if eq .Mode "setup"}}
+<h2>Create admin password</h2>
+<p class="sub">First-time setup. You will use this password to sign in to the admin page.</p>
+{{if .Error}}<p class="err">{{.Error}}</p>{{end}}
+<form method="post" action="/admin/setup">
+ <label class="sub">Password (8+ characters)</label>
+ <input type="password" name="password" autocomplete="new-password" minlength="8" autofocus required>
+ <label class="sub">Confirm password</label>
+ <input type="password" name="confirm" autocomplete="new-password" minlength="8" required>
+ <button>Create password</button>
+</form>
+{{else}}
+<h2>Admin sign in</h2>
+{{if .Error}}<p class="err">{{.Error}}</p>{{end}}
+<form method="post" action="/admin/login">
+ <label class="sub">Password</label>
+ <input type="password" name="password" autocomplete="current-password" autofocus required>
+ <button>Sign in</button>
+</form>
+{{end}}
+</body></html>`))
+
+var publicTmpl = template.Must(template.New("public").Parse(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="30">
+<title>World of Ascension — Online Servers</title>
+<style>
+ body{font-family:system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;background:#0f1117;color:#e6e6e6}
+ h1{margin-bottom:.2rem} .sub{color:#8b93a7;margin-top:0}
+ table{width:100%;border-collapse:collapse;margin-top:1rem}
+ th,td{text-align:left;padding:.6rem .5rem;border-bottom:1px solid #232838}
+ th{color:#8b93a7;font-weight:600;font-size:.85rem;text-transform:uppercase}
+ code{background:#1a1f2e;padding:.1rem .35rem;border-radius:4px} a{color:#7aa7ff} .on{color:#5ad17a} .off{color:#e0626b} tr.down td{opacity:.6}
+</style></head><body>
+<h1>World of Ascension</h1>
+<p class="sub">{{.OnlineCount}} online of {{len .Servers}} server{{if ne (len .Servers) 1}}s{{end}}{{if not .Updated.IsZero}} · updated {{.Updated.Format "15:04:05 MST"}}{{end}}</p>
+{{if .Servers}}
+<table><thead><tr><th>Server</th><th>Address</th><th>Players</th><th>Region</th><th>Version</th><th>Status</th></tr></thead><tbody>
+{{range .Servers}}<tr{{if not .Online}} class="down"{{end}}><td>{{.Name}}</td><td>{{if .Address}}{{if and .Online .AddressURL}}<a href="{{.AddressURL}}" target="_blank" rel="noopener noreferrer"><code>{{.AddressShown}}</code></a>{{else}}<code>{{.AddressShown}}</code>{{end}}{{end}}</td><td>{{.PlayersLabel}}</td><td>{{.Region}}</td><td>{{.Version}}</td><td>{{if .Online}}<span class="on">&#9679; Online</span>{{else}}<span class="off">&#9679; Offline</span>{{end}}</td></tr>
+{{end}}</tbody></table>
+{{else}}<p>No servers are listed right now.</p>{{end}}
+</body></html>`))
+
+var adminTmpl = template.Must(template.New("admin").Parse(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WoA Admin</title>
+<style>
+ body{font-family:system-ui,sans-serif;max-width:1100px;margin:2rem auto;padding:0 1rem;background:#0f1117;color:#e6e6e6}
+ .sub{color:#8b93a7} .err{background:#3a1d1d;border:1px solid #7a2e2e;padding:.6rem;border-radius:6px}
+ table{width:100%;border-collapse:collapse;margin-top:1rem}
+ th,td{text-align:left;padding:.5rem;border-bottom:1px solid #232838;font-size:.92rem}
+ th{color:#8b93a7;font-size:.8rem;text-transform:uppercase}
+ .on{color:#5ad17a} .off{color:#e0626b}
+ .msg{background:#1d2a3a;border:1px solid #2e4a7a;padding:.6rem;border-radius:6px}
+ .add{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.6rem}
+ input{background:#1a1f2e;color:#e6e6e6;border:1px solid #343b52;border-radius:6px;padding:.35rem .5rem}
+ summary{cursor:pointer;margin-top:1rem}
+ button{background:#232838;color:#e6e6e6;border:1px solid #343b52;border-radius:6px;padding:.25rem .6rem;cursor:pointer}
+ form{display:inline;margin:0}
+</style></head><body>
+<h1>World of Ascension — Admin</h1>
+<p class="sub">{{len .Servers}} total · {{.Online}} online{{if not .Updated.IsZero}} · refreshed {{.Updated.Format "15:04:05 MST"}}{{end}}
+ <form method="post" action="/admin/refresh"><button>Refresh now</button></form>
+ · <a href="/api/admin/servers" style="color:#7aa7ff">raw JSON</a> · <a href="/" style="color:#7aa7ff">public page</a>
+ <form method="post" action="/admin/logout"><button>Log out</button></form></p>
+{{if .Msg}}<p class="msg">{{.Msg}}</p>{{end}}
+{{if .Err}}<p class="err">Last directory error: {{.Err}}</p>{{end}}
+<details {{if not .WritesEnabled}}open{{end}}>
+<summary>Directory token (enables Add and Delete)</summary>
+<p class="sub">{{if .WritesEnabled}}A token is set.{{else}}No token set, so Add and Delete are disabled.{{end}}</p>
+<form method="post" action="/admin/token" class="add">
+ <input type="password" name="token" placeholder="Directory token" autocomplete="off" required>
+ <label class="sub"><input type="checkbox" name="remember" value="1"> remember on this server (saved in admin.json)</label>
+ <button>Save token</button>
+</form>
+{{if .WritesEnabled}}<form method="post" action="/admin/token/clear" style="margin-top:.5rem"><button>Remove token</button></form>{{end}}
+</details>
+<details {{if .WritesEnabled}}open{{end}}>
+<summary>Add a server to the directory</summary>
+{{if .WritesEnabled}}
+<form method="post" action="/admin/add" class="add">
+ <input name="roomId" placeholder="Room ID (e.g. eu-1)" required pattern="[A-Za-z0-9._-]{1,64}">
+ <input name="name" placeholder="Name" required>
+ <input name="region" placeholder="Region (e.g. eu)">
+ <input name="host" placeholder="Host / domain (e.g. play.example.com)" required size="32">
+ <input name="maxPlayers" type="number" min="0" placeholder="Max players">
+ <button>Add</button>
+</form>
+{{else}}<p class="sub">Save a directory token above to enable Add and Delete.</p>{{end}}
+</details>
+<table><thead><tr><th>Name</th><th>Address</th><th>Players</th><th>Region</th><th>Version</th><th>Last seen</th><th>Status</th><th></th></tr></thead><tbody>
+{{range .Servers}}<tr>
+<td>{{.Name}}</td><td>{{if .AddressURL}}<a href="{{.AddressURL}}" target="_blank" rel="noopener noreferrer" style="color:#7aa7ff">{{.AddressShown}}</a>{{else}}{{.AddressShown}}{{end}}</td><td>{{.PlayersLabel}}</td><td>{{.Region}}</td><td>{{.Version}}</td><td>{{.LastSeen}}</td>
+<td>{{if .Online}}<span class="on">online</span>{{else}}<span class="off">offline</span>{{end}}{{if .ProbeErr}} · <span class="sub" title="{{.ProbeErr}}">no live status (hover)</span>{{end}}</td>
+<td>{{if $.WritesEnabled}}<form method="post" action="/admin/delete" onsubmit="return confirm('Delete this server from the directory?')"><input type="hidden" name="id" value="{{.ID}}"><button>Delete</button></form>{{end}}</td>
+</tr>{{end}}</tbody></table>
+</body></html>`))
+
+// ---------- http ----------
+
+type App struct {
+	cfg   Config
+	store *Store
+	auth  *AdminAuth
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(v)
+}
+
+func (a *App) handlePublicPage(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	list, updated := a.store.PublicList()
+	w.Header().Set("Cache-Control", "no-cache")
+	online := 0
+	for _, sv := range list {
+		if sv.Online {
+			online++
+		}
+	}
+	_ = publicTmpl.Execute(w, map[string]any{"Servers": list, "Updated": updated, "OnlineCount": online})
+}
+
+func (a *App) handlePublicAPI(w http.ResponseWriter, r *http.Request) {
+	list, updated := a.store.PublicList()
+	out := make([]publicServer, 0, len(list))
+	online := 0
+	for _, s := range list {
+		out = append(out, s.public())
+		if s.Online {
+			online++
+		}
+	}
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"updatedAt":   updated,
+		"count":       len(out),
+		"onlineCount": online,
+		"servers":     out,
+	})
+}
+
+func hash(s string) [32]byte { return sha256.Sum256([]byte(s)) }
+
+const (
+	sessionCookie = "woa_admin"
+	sessionTTL    = 12 * time.Hour
+	passwordIters = 200000
+)
+
+type adminFile struct {
+	Salt     string `json:"salt"`
+	Hash     string `json:"hash"`
+	Iters    int    `json:"iters"`
+	DirToken string `json:"directoryToken,omitempty"`
+}
+
+type failState struct {
+	count int
+	first time.Time
+	until time.Time
+}
+
+// AdminAuth holds the admin password (as a salted hash), login sessions and login rate limits.
+type AdminAuth struct {
+	mu       sync.Mutex
+	file     string
+	envToken string
+	hash     string
+	salt     string
+	iters    int
+	dirToken string
+	sessions map[string]time.Time
+	fails    map[string]*failState
+}
+
+func derive(pw string, salt []byte, iters int) []byte {
+	h := sha256.Sum256(append(append([]byte{}, salt...), pw...))
+	for i := 1; i < iters; i++ {
+		h = sha256.Sum256(append(h[:], salt...))
+	}
+	return h[:]
+}
+
+func newAdminAuth(file, envToken string) *AdminAuth {
+	a := &AdminAuth{
+		file:     file,
+		envToken: envToken,
+		sessions: map[string]time.Time{},
+		fails:    map[string]*failState{},
+	}
+	if file != "" {
+		if b, err := os.ReadFile(file); err == nil {
+			var f adminFile
+			if json.Unmarshal(b, &f) == nil {
+				a.hash, a.salt, a.iters, a.dirToken = f.Hash, f.Salt, f.Iters, f.DirToken
+			}
+		}
+	}
+	return a
+}
+
+func (a *AdminAuth) saveLocked() {
+	if a.file == "" {
+		return
+	}
+	b, _ := json.MarshalIndent(adminFile{Salt: a.salt, Hash: a.hash, Iters: a.iters, DirToken: a.dirToken}, "", "  ")
+	if err := os.WriteFile(a.file, b, 0o600); err != nil {
+		log.Printf("could not save %s: %v", a.file, err)
+	}
+}
+
+func (a *AdminAuth) Configured() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.envToken != "" || a.hash != ""
+}
+
+func (a *AdminAuth) SetPassword(pw string) {
+	salt := make([]byte, 16)
+	_, _ = rand.Read(salt)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.salt = hex.EncodeToString(salt)
+	a.iters = passwordIters
+	a.hash = hex.EncodeToString(derive(pw, salt, a.iters))
+	a.saveLocked()
+}
+
+func (a *AdminAuth) Verify(pw string) bool {
+	a.mu.Lock()
+	env, hx, sx, iters := a.envToken, a.hash, a.salt, a.iters
+	a.mu.Unlock()
+	if env != "" {
+		x, y := hash(env), hash(pw)
+		return subtle.ConstantTimeCompare(x[:], y[:]) == 1
+	}
+	if hx == "" || iters <= 0 {
+		return false
+	}
+	salt, err1 := hex.DecodeString(sx)
+	want, err2 := hex.DecodeString(hx)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare(derive(pw, salt, iters), want) == 1
+}
+
+func (a *AdminAuth) DirToken() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.dirToken
+}
+
+// SetDirToken remembers the directory token on disk only when persist is true.
+func (a *AdminAuth) SetDirToken(tok string, persist bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if persist {
+		a.dirToken = tok
+	} else {
+		a.dirToken = ""
+	}
+	a.saveLocked()
+}
+
+func (a *AdminAuth) NewSession() string {
+	b := make([]byte, 32)
+	_, _ = rand.Read(b)
+	id := hex.EncodeToString(b)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := time.Now()
+	for k, exp := range a.sessions {
+		if now.After(exp) {
+			delete(a.sessions, k)
+		}
+	}
+	a.sessions[id] = now.Add(sessionTTL)
+	return id
+}
+
+func (a *AdminAuth) ValidSession(id string) bool {
+	if id == "" {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	exp, ok := a.sessions[id]
+	if !ok {
+		return false
+	}
+	if time.Now().After(exp) {
+		delete(a.sessions, id)
+		return false
+	}
+	return true
+}
+
+func (a *AdminAuth) EndSession(id string) {
+	a.mu.Lock()
+	delete(a.sessions, id)
+	a.mu.Unlock()
+}
+
+func (a *AdminAuth) Blocked(ip string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	f := a.fails[ip]
+	return f != nil && time.Now().Before(f.until)
+}
+
+func (a *AdminAuth) Fail(ip string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := time.Now()
+	f := a.fails[ip]
+	if f == nil || now.Sub(f.first) > 10*time.Minute {
+		f = &failState{first: now}
+		a.fails[ip] = f
+	}
+	f.count++
+	if f.count >= 5 {
+		f.until = now.Add(10 * time.Minute)
+	}
+}
+
+func (a *AdminAuth) Succeed(ip string) {
+	a.mu.Lock()
+	delete(a.fails, ip)
+	a.mu.Unlock()
+}
+
+var trustProxy bool
+
+// remoteIP is the address of the TCP peer (behind a proxy: the proxy itself).
+func remoteIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+// clientIP is used for login rate limiting. Behind a proxy (TRUST_PROXY) every request comes from the proxy, so the real
+// client is read from X-Forwarded-For; without it one visitor's failed logins would lock everybody out.
+func clientIP(r *http.Request) string {
+	if trustProxy {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			first := strings.TrimSpace(strings.Split(xff, ",")[0])
+			if net.ParseIP(first) != nil {
+				return first
+			}
+		}
+	}
+	return remoteIP(r)
+}
+
+// isLoopback decides who may create the first admin password. It deliberately ignores X-Forwarded-For, which anyone can fake.
+func isLoopback(r *http.Request) bool {
+	ip := net.ParseIP(remoteIP(r))
+	return ip != nil && ip.IsLoopback()
+}
+
+// sameOrigin blocks cross-site form posts.
+func sameOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true // non-browser clients (curl) don't send Origin
+	}
+	u, err := url.Parse(origin)
+	return err == nil && u.Host == r.Host
+}
+
+func (a *App) startSession(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    a.auth.NewSession(),
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		Secure:   r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
+		MaxAge:   int(sessionTTL.Seconds()),
+	})
+}
+
+func (a *App) admin(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		authed, viaToken := false, false
+
+		if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+			ip := clientIP(r)
+			if a.auth.Blocked(ip) {
+				http.Error(w, "too many failed attempts", http.StatusTooManyRequests)
+				return
+			}
+			if a.auth.Verify(strings.TrimPrefix(h, "Bearer ")) {
+				authed, viaToken = true, true
+				a.auth.Succeed(ip)
+			} else {
+				a.auth.Fail(ip)
+			}
+		}
+		if !authed {
+			if c, err := r.Cookie(sessionCookie); err == nil && a.auth.ValidSession(c.Value) {
+				authed = true
+			}
+		}
+		if !authed {
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			if a.auth.Configured() {
+				http.Redirect(w, r, "/admin/login", http.StatusSeeOther)
+			} else {
+				http.Redirect(w, r, "/admin/setup", http.StatusSeeOther)
+			}
+			return
+		}
+		if r.Method == http.MethodPost && !viaToken && !sameOrigin(r) {
+			http.Error(w, "cross-origin request blocked", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		next(w, r)
+	}
+}
+
+func (a *App) renderAuth(w http.ResponseWriter, status int, mode, errMsg string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = authTmpl.Execute(w, map[string]any{"Mode": mode, "Error": errMsg})
+}
+
+func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if !a.auth.Configured() {
+		http.Redirect(w, r, "/admin/setup", http.StatusSeeOther)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		a.renderAuth(w, http.StatusOK, "login", "")
+	case http.MethodPost:
+		if !sameOrigin(r) {
+			http.Error(w, "cross-origin request blocked", http.StatusForbidden)
+			return
+		}
+		ip := clientIP(r)
+		if a.auth.Blocked(ip) {
+			a.renderAuth(w, http.StatusTooManyRequests, "login", "Too many failed attempts. Try again in 10 minutes.")
+			return
+		}
+		if err := r.ParseForm(); err != nil {
+			a.renderAuth(w, http.StatusBadRequest, "login", "Bad request.")
+			return
+		}
+		if !a.auth.Verify(r.FormValue("password")) {
+			a.auth.Fail(ip)
+			a.renderAuth(w, http.StatusUnauthorized, "login", "Wrong password.")
+			return
+		}
+		a.auth.Succeed(ip)
+		a.startSession(w, r)
+		http.Redirect(w, r, "/admin", http.StatusSeeOther)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (a *App) handleSetup(w http.ResponseWriter, r *http.Request) {
+	if a.auth.Configured() {
+		http.Redirect(w, r, "/admin/login", http.StatusSeeOther)
+		return
+	}
+	if !isLoopback(r) {
+		a.renderAuth(w, http.StatusForbidden, "blocked", "")
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		a.renderAuth(w, http.StatusOK, "setup", "")
+	case http.MethodPost:
+		if !sameOrigin(r) {
+			http.Error(w, "cross-origin request blocked", http.StatusForbidden)
+			return
+		}
+		if err := r.ParseForm(); err != nil {
+			a.renderAuth(w, http.StatusBadRequest, "setup", "Bad request.")
+			return
+		}
+		pw := r.FormValue("password")
+		switch {
+		case len(pw) < 8:
+			a.renderAuth(w, http.StatusBadRequest, "setup", "Use at least 8 characters.")
+			return
+		case pw != r.FormValue("confirm"):
+			a.renderAuth(w, http.StatusBadRequest, "setup", "Passwords do not match.")
+			return
+		}
+		a.auth.SetPassword(pw)
+		a.startSession(w, r)
+		http.Redirect(w, r, "/admin", http.StatusSeeOther)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (a *App) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie(sessionCookie); err == nil {
+		a.auth.EndSession(c.Value)
+	}
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
+	http.Redirect(w, r, "/admin/login", http.StatusSeeOther)
+}
+
+func (a *App) handleSetToken(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	tok := strings.TrimSpace(r.FormValue("token"))
+	if tok == "" {
+		a.respond(w, r, http.StatusBadRequest, errors.New("enter a directory token"), "")
+		return
+	}
+	remember := r.FormValue("remember") == "1"
+	a.store.SetWriteToken(tok)
+	a.auth.SetDirToken(tok, remember)
+	msg := "Directory token saved for this session. Add and Delete are enabled."
+	if remember {
+		msg = "Directory token saved and remembered on this server. Add and Delete are enabled."
+	}
+	a.respond(w, r, 0, nil, msg)
+}
+
+func (a *App) handleClearToken(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	a.store.SetWriteToken("")
+	a.auth.SetDirToken("", false)
+	a.respond(w, r, 0, nil, "Directory token removed. Add and Delete are disabled.")
+}
+
+func (a *App) handleAdminPage(w http.ResponseWriter, r *http.Request) {
+	all, updated, lastErr := a.store.Snapshot()
+	online := 0
+	for _, s := range all {
+		if s.Online {
+			online++
+		}
+	}
+	_ = adminTmpl.Execute(w, map[string]any{
+		"Servers": all, "Updated": updated, "Err": lastErr,
+		"Online": online,
+		"Msg": r.URL.Query().Get("msg"), "WritesEnabled": a.store.WritesEnabled(),
+	})
+}
+
+func (a *App) handleAdminAPI(w http.ResponseWriter, r *http.Request) {
+	all, updated, lastErr := a.store.Snapshot()
+	type adminServer struct {
+		ID         string         `json:"id"`
+		Name       string         `json:"name"`
+		Address    string         `json:"address"`
+		Players    int            `json:"players"`
+		MaxPlayers int            `json:"maxPlayers"`
+		Version    string         `json:"version"`
+		Region     string         `json:"region"`
+		Online     bool           `json:"online"`
+		Live       bool           `json:"live"`
+		ProbeError string         `json:"probeError,omitempty"`
+		LastSeen   string         `json:"lastSeen,omitempty"`
+		Raw        map[string]any `json:"raw"`
+	}
+	out := make([]adminServer, 0, len(all))
+	for _, s := range all {
+		out = append(out, adminServer{s.ID, s.Name, s.Address, s.Players, s.MaxPlayers, s.Version, s.Region, s.Online, s.Live, s.ProbeErr, s.LastSeen, s.Raw})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"updatedAt": updated, "lastError": lastErr, "count": len(out), "servers": out,
+	})
+}
+
+func (a *App) done(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	http.Redirect(w, r, "/admin", http.StatusSeeOther)
+}
+
+func (a *App) handleRefresh(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if err := a.store.Refresh(ctx); err != nil && strings.HasPrefix(r.URL.Path, "/api/") {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	a.done(w, r)
+}
+
+func validRoomID(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	for _, c := range id {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '-', c == '_', c == '.':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// splitHostPort accepts "play.example.com", "play.example.com:8080", "https://play.example.com/" and returns host + port.
+// With no port given it uses def, or 443 when def is 0 (hosted servers are https on the normal port).
+func splitHostPort(h string, def int) (string, int) {
+	h = strings.TrimSpace(h)
+	port := def
+	switch {
+	case strings.HasPrefix(strings.ToLower(h), "https://"):
+		h, port = h[8:], 443
+	case strings.HasPrefix(strings.ToLower(h), "http://"):
+		h, port = h[7:], 80
+	}
+	if i := strings.IndexAny(h, "/?#"); i >= 0 {
+		h = h[:i]
+	}
+	if host, ps, err := net.SplitHostPort(h); err == nil {
+		if p, e := strconv.Atoi(ps); e == nil {
+			h, port = host, p
+		} else {
+			h, port = host, -1
+		}
+	}
+	if port == 0 {
+		port = 443
+	}
+	return h, port
+}
+
+func parseNewServer(r *http.Request) (NewServer, error) {
+	var n NewServer
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		var in struct {
+			RoomID     string `json:"roomId"`
+			Name       string `json:"name"`
+			Region     string `json:"region"`
+			Host       string `json:"host"`
+			Port       int    `json:"port"`
+			MaxPlayers int    `json:"maxPlayers"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&in); err != nil {
+			return n, errors.New("invalid JSON body")
+		}
+		n = NewServer{in.RoomID, in.Name, in.Region, in.Host, in.Port, in.MaxPlayers}
+	} else {
+		if err := r.ParseForm(); err != nil {
+			return n, err
+		}
+		n.RoomID = r.FormValue("roomId")
+		n.Name = r.FormValue("name")
+		n.Region = r.FormValue("region")
+		n.Host = r.FormValue("host")
+		if v := strings.TrimSpace(r.FormValue("port")); v != "" {
+			p, err := strconv.Atoi(v)
+			if err != nil {
+				return n, errors.New("port must be a number")
+			}
+			n.Port = p
+		}
+		if v := strings.TrimSpace(r.FormValue("maxPlayers")); v != "" {
+			m, err := strconv.Atoi(v)
+			if err != nil {
+				return n, errors.New("max players must be a number")
+			}
+			n.MaxPlayers = m
+		}
+	}
+	n.RoomID = strings.TrimSpace(n.RoomID)
+	n.Name = strings.TrimSpace(n.Name)
+	n.Region = strings.TrimSpace(n.Region)
+	n.Host = strings.TrimSpace(n.Host)
+
+	n.Host, n.Port = splitHostPort(n.Host, n.Port)
+
+	switch {
+	case !validRoomID(n.RoomID):
+		return n, errors.New("room ID is required (letters, digits, - _ . only, max 64 characters)")
+	case n.Name == "":
+		return n, errors.New("name is required")
+	case n.Host == "":
+		return n, errors.New("host / domain is required")
+	case n.Port < 1 || n.Port > 65535:
+		return n, errors.New("invalid port in the host (use host or host:port)")
+	case n.MaxPlayers < 0 || n.MaxPlayers > 100000:
+		return n, errors.New("max players must be between 0 and 100000")
+	}
+	return n, nil
+}
+
+// respond answers JSON for /api/ routes and redirects back to /admin with a message for form posts.
+func (a *App) respond(w http.ResponseWriter, r *http.Request, errStatus int, err error, okMsg string) {
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		if err != nil {
+			writeJSON(w, errStatus, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": okMsg})
+		return
+	}
+	msg := okMsg
+	if err != nil {
+		msg = "Error: " + err.Error()
+	}
+	http.Redirect(w, r, "/admin?msg="+url.QueryEscape(msg), http.StatusSeeOther)
+}
+
+func (a *App) handleAdd(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	n, err := parseNewServer(r)
+	if err != nil {
+		a.respond(w, r, http.StatusBadRequest, err, "")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if err := a.store.AddServer(ctx, n); err != nil {
+		a.respond(w, r, http.StatusBadGateway, err, "")
+		return
+	}
+	a.respond(w, r, 0, nil, "Added "+n.RoomID+" to the directory.")
+}
+
+func (a *App) handleDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	id := r.FormValue("id")
+	roomID, ok := a.store.roomIDFor(id)
+	if !ok {
+		a.respond(w, r, http.StatusNotFound, errors.New("server not found, or it has no room ID"), "")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if err := a.store.DeleteServer(ctx, roomID); err != nil {
+		a.respond(w, r, http.StatusBadGateway, err, "")
+		return
+	}
+	a.respond(w, r, 0, nil, "Deleted "+roomID+" from the directory.")
+}
+
+func main() {
+	cfg := loadConfig()
+	trustProxy = envBool("TRUST_PROXY", os.Getenv("RENDER") != "")
+	store := NewStore(cfg)
+	auth := newAdminAuth(cfg.AdminFile, cfg.AdminToken)
+	if store.writeTokenValue() == "" && auth.DirToken() != "" {
+		store.SetWriteToken(auth.DirToken())
+	}
+	if os.Getenv("RENDER") != "" {
+		switch {
+		case cfg.AdminToken == "" && !auth.Configured():
+			log.Printf("WARNING: no ADMIN_TOKEN set. On Render the first-run password page cannot be used (it only works from localhost), so /admin is unreachable. Set ADMIN_TOKEN in the service's Environment.")
+		case cfg.AdminToken != "" && len(cfg.AdminToken) < 12:
+			log.Printf("WARNING: ADMIN_TOKEN is short (%d chars). It is the admin password of a public website: use 16+ random characters.", len(cfg.AdminToken))
+		}
+	}
+	if !auth.Configured() {
+		log.Printf("Admin password not set yet: open http://localhost:%s/admin on this computer to create it", cfg.Port)
+	}
+	app := &App{cfg: cfg, store: store, auth: auth}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go store.Run(ctx)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", app.handlePublicPage)
+	mux.HandleFunc("/api/servers", app.handlePublicAPI)
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+
+	mux.HandleFunc("/admin/login", app.handleLogin)
+	mux.HandleFunc("/admin/setup", app.handleSetup)
+	mux.HandleFunc("/admin/logout", app.admin(app.handleLogout))
+	mux.HandleFunc("/admin/token", app.admin(app.handleSetToken))
+	mux.HandleFunc("/admin/token/clear", app.admin(app.handleClearToken))
+	mux.HandleFunc("/admin", app.admin(app.handleAdminPage))
+	mux.HandleFunc("/api/admin/servers", app.admin(app.handleAdminAPI))
+	mux.HandleFunc("/admin/refresh", app.admin(app.handleRefresh))
+	mux.HandleFunc("/api/admin/refresh", app.admin(app.handleRefresh))
+	mux.HandleFunc("/admin/add", app.admin(app.handleAdd))
+	mux.HandleFunc("/api/admin/add", app.admin(app.handleAdd))
+	mux.HandleFunc("/admin/delete", app.admin(app.handleDelete))
+	mux.HandleFunc("/api/admin/delete", app.admin(app.handleDelete))
+
+	srv := &http.Server{
+		Addr:              ":" + cfg.Port,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      20 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+
+	log.Printf("listening on :%s, directory=%s%s", cfg.Port, cfg.DirectoryURL, cfg.ServersPath)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+}

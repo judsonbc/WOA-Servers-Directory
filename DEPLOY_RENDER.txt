@@ -1,0 +1,24 @@
+DEPLOYING woa-server-list ON RENDER.COM
+
+1. Put the folder in a GitHub/GitLab repository (go.mod, main.go, render.yaml at the top; do NOT commit admin.json: .gitignore covers it).
+2. Render dashboard > New > Blueprint > pick the repository. It reads render.yaml.
+   (Or New > Web Service by hand: Runtime Go, Build  go build -tags netgo -ldflags "-s -w" -o app .   Start  ./app   Health check path  /healthz)
+3. When asked, fill in:
+     ADMIN_TOKEN       the password you will use at /admin (16+ random characters). REQUIRED on Render: the normal
+                       "create password on first run" page only works from localhost, which a hosted server is not.
+     DIRECTORY_TOKEN   the directory's write token (optional; without it Add / Delete are off, the list still works.
+                       You can also paste it later at /admin > Directory token).
+4. Deploy. Public list:  https://<name>.onrender.com/     Admin:  https://<name>.onrender.com/admin   (sign in with ADMIN_TOKEN)
+   JSON for other tools: https://<name>.onrender.com/api/servers
+   Render sets PORT by itself; the program already reads it.
+
+FREE PLAN LIMITS
+  - The service sleeps after ~15 minutes without visitors; the next visit takes about a minute to wake it. An uptime pinger on /healthz keeps it awake.
+  - The disk is temporary, so a directory token saved with "remember" in /admin is lost on restart: use the DIRECTORY_TOKEN variable instead.
+    The server list itself lives in the directory and is not affected.
+
+GOOD TO KNOW
+  - TRUST_PROXY=true (set automatically on Render) makes the login attempt limiter see each visitor's real IP instead of Render's proxy.
+  - Game servers must be reachable from the internet for the live player count (GET /api/status). A server on a home/LAN address still
+    appears (from the directory) but without live players.
+  - Logs: Render dashboard > Logs. The first lines warn when ADMIN_TOKEN is missing or weak.

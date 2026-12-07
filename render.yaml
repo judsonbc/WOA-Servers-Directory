@@ -1,0 +1,28 @@
+# Render Blueprint for woa-server-list.  New > Blueprint, point it at the repository that holds this folder.
+# (If the Go files are in a sub-folder of the repository, add   rootDir: woa-server-list   under the service.)
+services:
+  - type: web
+    name: woa-server-list
+    runtime: go
+    plan: free                      # free sleeps after 15 min idle (see DEPLOY_RENDER.txt)
+    buildCommand: go build -tags netgo -ldflags "-s -w" -o app .
+    startCommand: ./app
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: ADMIN_TOKEN             # the admin password for /admin (Render asks for it when you create the service)
+        sync: false
+      - key: DIRECTORY_TOKEN         # write token of the directory (enables Add / Delete). Optional: can also be typed in /admin
+        sync: false
+      - key: DIRECTORY_URL
+        value: https://world-of-ascension-server.judsonbc.workers.dev
+      - key: SERVERS_PATH
+        value: /directory
+      - key: REFRESH_EVERY
+        value: 15s
+      - key: STALE_AFTER
+        value: 2m
+      - key: PROBE_STATUS
+        value: "true"
+      - key: TRUST_PROXY
+        value: "true"
