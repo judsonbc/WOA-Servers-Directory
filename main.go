@@ -27,6 +27,7 @@
 //   TRUST_PROXY     true behind a reverse proxy (default true on Render): the client IP for login rate limiting comes from X-Forwarded-For
 //   PROBE_STATUS    default true: ask every listed game server for GET /api/status (live players, version, reachable). Set false to trust the directory only
 //   PROBE_TIMEOUT   default 3s per server
+//   PROBE_MIN_INTERVAL default 5s. Every page load / API call re-asks the game servers for live players (no directory read involved), at most this often
 package main
 
 import (
@@ -68,6 +69,7 @@ type Config struct {
 	StaleAfter    time.Duration
 	ProbeStatus   bool
 	ProbeTimeout  time.Duration
+	ProbeMinGap   time.Duration
 }
 
 func env(key, def string) string {
@@ -113,6 +115,7 @@ func loadConfig() Config {
 		StaleAfter:    envDur("STALE_AFTER", 2*time.Minute),
 		ProbeStatus:   !strings.EqualFold(env("PROBE_STATUS", "true"), "false") && env("PROBE_STATUS", "true") != "0",
 		ProbeTimeout:  envDur("PROBE_TIMEOUT", 3*time.Second),
+		ProbeMinGap:   envDur("PROBE_MIN_INTERVAL", 5*time.Second),
 	}
 }
 
@@ -456,6 +459,10 @@ type Store struct {
 	servers     []Server
 	lastRefresh time.Time
 	refreshMu   sync.Mutex // one directory read at a time
+	probeMu     sync.Mutex // one round of live-status checks at a time
+	base        []Server   // the list exactly as the directory gave it (before live-status checks); every probe round starts from this
+	gen         int        // changes whenever base is replaced, so an old probe round never overwrites a newer directory read
+	lastProbe   time.Time
 	lastTry     time.Time  // last attempt, successful or not: a failing directory is not hammered
 	lastError   string
 	foundPath   string
@@ -605,19 +612,75 @@ func (s *Store) Refresh(ctx context.Context) error {
 	for _, m := range items {
 		list = append(list, normalize(m, now, s.cfg.StaleAfter))
 	}
-	if s.cfg.ProbeStatus {
-		probeAll(ctx, s.cfg.ProbeTimeout, list)
-	}
 	sort.SliceStable(list, func(i, j int) bool {
 		return strings.ToLower(list[i].Name) < strings.ToLower(list[j].Name)
 	})
+	base := append([]Server(nil), list...) // directory view, before live-status checks
+	if s.cfg.ProbeStatus {
+		prev := s.liveSet()
+		probeAll(ctx, s.cfg.ProbeTimeout, list)
+		markDropped(list, prev)
+	}
 
 	s.mu.Lock()
+	s.base = base
+	s.gen++
 	s.servers = list
 	s.lastRefresh = now
+	s.lastProbe = time.Now()
 	s.lastError = ""
 	s.mu.Unlock()
 	return nil
+}
+
+// liveSet: ids of the servers that answered the last live-status check.
+func (s *Store) liveSet() map[string]bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	m := map[string]bool{}
+	for _, sv := range s.servers {
+		if sv.Live && sv.ID != "" {
+			m[sv.ID] = true
+		}
+	}
+	return m
+}
+
+// markDropped: a server that answered before but does not answer now is offline, even if the (possibly old) directory data still says online.
+func markDropped(list []Server, prevLive map[string]bool) {
+	for i := range list {
+		if !list[i].Live && list[i].ID != "" && prevLive[list[i].ID] {
+			list[i].Online = false
+		}
+	}
+}
+
+// Reprobe asks every listed game server for its live status again (players, version, reachable) WITHOUT reading the directory:
+// name, address and region stay as the directory last gave them. At most once per ProbeMinGap, and concurrent visitors share one round.
+func (s *Store) Reprobe() {
+	if !s.cfg.ProbeStatus {
+		return
+	}
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	s.mu.RLock()
+	gen, last := s.gen, s.lastProbe
+	base := append([]Server(nil), s.base...)
+	s.mu.RUnlock()
+	if len(base) == 0 || time.Since(last) < s.cfg.ProbeMinGap {
+		return
+	}
+	prev := s.liveSet()
+	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.ProbeTimeout+2*time.Second)
+	defer cancel()
+	probeAll(ctx, s.cfg.ProbeTimeout, base)
+	markDropped(base, prev)
+	s.mu.Lock()
+	if s.gen == gen { // the directory was not re-read meanwhile
+		s.servers = base
+		s.lastProbe = time.Now()
+	}
+	s.mu.Unlock()
 }
 
 func (s *Store) fail(err error) error {
@@ -628,9 +691,16 @@ func (s *Store) fail(err error) error {
 	return err
 }
 
-// EnsureFresh reads the directory only when the cached list is older than CacheTTL (0 = only when nothing was ever loaded).
-// Concurrent visitors share one read, and a failed read is not retried for 30 seconds.
+// EnsureFresh is called on every page load / API call: the directory (D1) is read only when the cached list is older than CacheTTL,
+// the game servers are asked for live players every time (at most once per ProbeMinGap).
 func (s *Store) EnsureFresh() {
+	s.ensureDirectory()
+	s.Reprobe()
+}
+
+// ensureDirectory reads the directory only when the cached list is older than CacheTTL (0 = only when nothing was ever loaded).
+// Concurrent visitors share one read, and a failed read is not retried for 30 seconds.
+func (s *Store) ensureDirectory() {
 	stale := func() bool {
 		s.mu.RLock()
 		last, tried := s.lastRefresh, s.lastTry
@@ -664,7 +734,11 @@ func (s *Store) Snapshot() (all []Server, updated time.Time, lastErr string) {
 	for i, sv := range s.servers {
 		all[i] = sv
 	}
-	return all, s.lastRefresh, s.lastError
+	updated = s.lastRefresh
+	if s.lastProbe.After(updated) {
+		updated = s.lastProbe
+	}
+	return all, updated, s.lastError
 }
 
 func (s *Store) PublicList() ([]Server, time.Time) {
