@@ -20,7 +20,9 @@
 //   DIRECTORY_URL   default https://world-of-ascension-server.judsonbc.workers.dev
 //   SERVERS_PATH    default auto (probes common list paths); or set an exact path like /servers
 //   DIRECTORY_TOKEN write token for the directory; enables Add/Delete (also accepted as UPSTREAM_TOKEN)
-//   REFRESH_EVERY   default 15s
+//   CACHE_TTL       default 10m. There is NO background polling: the directory is only read when somebody opens the page / API and the cached
+//                   list is older than this (one read at a time), after Add / Delete, or when you press "Refresh now" in /admin.
+//                   0 = read once after start, then only on "Refresh now". Protects the KV free read quota of the directory.
 //   STALE_AFTER     default 2m  (used only if servers report a last-seen timestamp)
 //   TRUST_PROXY     true behind a reverse proxy (default true on Render): the client IP for login rate limiting comes from X-Forwarded-For
 //   PROBE_STATUS    default true: ask every listed game server for GET /api/status (live players, version, reachable). Set false to trust the directory only
@@ -62,7 +64,7 @@ type Config struct {
 	UpstreamToken string
 	AdminToken    string
 	AdminFile     string
-	Refresh       time.Duration
+	CacheTTL      time.Duration
 	StaleAfter    time.Duration
 	ProbeStatus   bool
 	ProbeTimeout  time.Duration
@@ -107,7 +109,7 @@ func loadConfig() Config {
 		UpstreamToken: upstream,
 		AdminToken:    os.Getenv("ADMIN_TOKEN"),
 		AdminFile:     env("ADMIN_FILE", "admin.json"),
-		Refresh:       envDur("REFRESH_EVERY", 15*time.Second),
+		CacheTTL:      envDur("CACHE_TTL", 10*time.Minute),
 		StaleAfter:    envDur("STALE_AFTER", 2*time.Minute),
 		ProbeStatus:   !strings.EqualFold(env("PROBE_STATUS", "true"), "false") && env("PROBE_STATUS", "true") != "0",
 		ProbeTimeout:  envDur("PROBE_TIMEOUT", 3*time.Second),
@@ -453,6 +455,8 @@ type Store struct {
 	mu          sync.RWMutex
 	servers     []Server
 	lastRefresh time.Time
+	refreshMu   sync.Mutex // one directory read at a time
+	lastTry     time.Time  // last attempt, successful or not: a failing directory is not hammered
 	lastError   string
 	foundPath   string
 	writeToken  string
@@ -624,18 +628,32 @@ func (s *Store) fail(err error) error {
 	return err
 }
 
-func (s *Store) Run(ctx context.Context) {
-	_ = s.Refresh(ctx)
-	t := time.NewTicker(s.cfg.Refresh)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			_ = s.Refresh(ctx)
+// EnsureFresh reads the directory only when the cached list is older than CacheTTL (0 = only when nothing was ever loaded).
+// Concurrent visitors share one read, and a failed read is not retried for 30 seconds.
+func (s *Store) EnsureFresh() {
+	stale := func() bool {
+		s.mu.RLock()
+		last, tried := s.lastRefresh, s.lastTry
+		s.mu.RUnlock()
+		if last.IsZero() {
+			return time.Since(tried) >= 30*time.Second
 		}
+		return s.cfg.CacheTTL > 0 && time.Since(last) >= s.cfg.CacheTTL && time.Since(tried) >= 30*time.Second
 	}
+	if !stale() {
+		return
+	}
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+	if !stale() { // somebody else refreshed while we waited
+		return
+	}
+	s.mu.Lock()
+	s.lastTry = time.Now()
+	s.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_ = s.Refresh(ctx)
 }
 
 // Snapshot returns a copy of all servers.
@@ -818,7 +836,6 @@ var authTmpl = template.Must(template.New("auth").Parse(`<!doctype html>
 var publicTmpl = template.Must(template.New("public").Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="refresh" content="30">
 <title>World of Ascension — Online Servers</title>
 <style>
  body{font-family:system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;background:#0f1117;color:#e6e6e6}
@@ -876,7 +893,7 @@ var adminTmpl = template.Must(template.New("admin").Parse(`<!doctype html>
 <summary>Add a server to the directory</summary>
 {{if .WritesEnabled}}
 <form method="post" action="/admin/add" class="add">
- <input name="roomId" placeholder="Room ID (e.g. eu-1)" required pattern="[A-Za-z0-9._-]{1,64}">
+ <input name="roomId" placeholder="Room ID (e.g. eu-1)" required pattern="[a-z0-9\-]{1,64}" title="lowercase letters, digits and - only">
  <input name="name" placeholder="Name" required>
  <input name="region" placeholder="Region (e.g. eu)">
  <input name="host" placeholder="Host / domain (e.g. play.example.com)" required size="32">
@@ -914,6 +931,7 @@ func (a *App) handlePublicPage(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	a.store.EnsureFresh()
 	list, updated := a.store.PublicList()
 	w.Header().Set("Cache-Control", "no-cache")
 	online := 0
@@ -926,6 +944,7 @@ func (a *App) handlePublicPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handlePublicAPI(w http.ResponseWriter, r *http.Request) {
+	a.store.EnsureFresh()
 	list, updated := a.store.PublicList()
 	out := make([]publicServer, 0, len(list))
 	online := 0
@@ -1350,6 +1369,7 @@ func (a *App) handleClearToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleAdminPage(w http.ResponseWriter, r *http.Request) {
+	a.store.EnsureFresh()
 	all, updated, lastErr := a.store.Snapshot()
 	online := 0
 	for _, s := range all {
@@ -1365,6 +1385,7 @@ func (a *App) handleAdminPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleAdminAPI(w http.ResponseWriter, r *http.Request) {
+	a.store.EnsureFresh()
 	all, updated, lastErr := a.store.Snapshot()
 	type adminServer struct {
 		ID         string         `json:"id"`
@@ -1417,7 +1438,7 @@ func validRoomID(id string) bool {
 	}
 	for _, c := range id {
 		switch {
-		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '-', c == '_', c == '.':
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '-':
 		default:
 			return false
 		}
@@ -1495,6 +1516,7 @@ func parseNewServer(r *http.Request) (NewServer, error) {
 	n.Region = strings.TrimSpace(n.Region)
 	n.Host = strings.TrimSpace(n.Host)
 
+	n.RoomID = strings.ToLower(strings.TrimSpace(n.RoomID))
 	n.Host, n.Port = splitHostPort(n.Host, n.Port)
 
 	switch {
@@ -1591,7 +1613,6 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go store.Run(ctx)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", app.handlePublicPage)

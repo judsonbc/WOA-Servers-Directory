@@ -18,8 +18,8 @@ services:
         value: https://world-of-ascension-server.judsonbc.workers.dev
       - key: SERVERS_PATH
         value: /directory
-      - key: REFRESH_EVERY
-        value: 15s
+      - key: CACHE_TTL            # no background polling: the directory is read only when a visitor opens the page and the list is older than this
+        value: 10m
       - key: STALE_AFTER
         value: 2m
       - key: PROBE_STATUS

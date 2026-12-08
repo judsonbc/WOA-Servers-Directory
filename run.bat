@@ -10,8 +10,9 @@ rem Your Cloudflare Worker directory, and its public list route
 set DIRECTORY_URL=https://world-of-ascension-server.judsonbc.workers.dev
 set SERVERS_PATH=/directory
 
-rem How often to poll the directory, and when a server with a last-seen time counts as offline
-set REFRESH_EVERY=15s
+rem No background polling (saves the directory's KV free reads). The directory is read only when a visitor opens the page and the list is older than CACHE_TTL.
+rem 0 = read once after start, then only when you press "Refresh now" in /admin. STALE_AFTER = when a server with a last-seen time counts as offline.
+set CACHE_TTL=10m
 set STALE_AFTER=2m
 
 rem The admin password and directory token are entered on the website (/admin).
@@ -24,7 +25,7 @@ set PROBE_TIMEOUT=3s
 
 rem Optional overrides, normally leave these unset:
 rem set ADMIN_TOKEN=
-rem set DIRECTORY_TOKEN=
+set DIRECTORY_TOKEN=woa_73c5533f3d617cd5beb2909ef2eb98a22e1266a36cadc920
 rem ================================================
 
 where go >nul 2>nul
