@@ -6,16 +6,17 @@ rem ==================== CONFIG ====================
 rem Port the list server listens on
 set PORT=8888
 
-rem Your Cloudflare Worker directory, and its public list route
-set DIRECTORY_URL=https://world-of-ascension-server.judsonbc.workers.dev
-set SERVERS_PATH=/directory
+rem The GitHub repository that holds the server list (owner/name) and the JSON file inside it
+set GITHUB_REPO=YOUR_GITHUB_USER/woa-servers
+set GITHUB_FILE=servers.json
+rem set GITHUB_BRANCH=main
 
-rem No background polling (saves the directory's free read quota). The directory is read only when a visitor opens the page and the list is older than CACHE_TTL.
+rem No background polling (keeps GitHub API use low). The GitHub file is read only when a visitor opens the page and the list is older than CACHE_TTL.
 rem 0 = read once after start, then only when you press "Refresh now" in /admin. STALE_AFTER = when a server with a last-seen time counts as offline.
 set CACHE_TTL=10m
 set STALE_AFTER=2m
 
-rem The admin password and directory token are entered on the website (/admin).
+rem The admin password and GitHub token are entered on the website (/admin).
 rem This file stores the password hash (and the token, only if you tick "remember").
 set ADMIN_FILE=admin.json
 
@@ -27,7 +28,7 @@ set PROBE_MIN_INTERVAL=5s
 
 rem Optional overrides, normally leave these unset:
 rem set ADMIN_TOKEN=
-rem set DIRECTORY_TOKEN=
+rem set GITHUB_TOKEN=
 rem ================================================
 
 where go >nul 2>nul

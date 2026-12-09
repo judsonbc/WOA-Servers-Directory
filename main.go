@@ -1,6 +1,6 @@
 // World of Ascension server list
 //
-// Polls the server directory, caches the result, and serves:
+// Reads the server list from a JSON file in a GitHub repository, caches the result, and serves:
 //   Public:  GET /                  HTML list of online servers
 //            GET /api/servers       JSON list of online servers
 //            GET /healthz
@@ -14,15 +14,17 @@
 // /admin/setup (only allowed from the same computer). API clients can send "Authorization: Bearer <password>".
 //
 // Env:
-//   ADMIN_FILE      default admin.json (stores the admin password hash and, if you tick "remember", the directory token)
+//   ADMIN_FILE      default admin.json (stores the admin password hash and, if you tick "remember", the GitHub token)
 //   ADMIN_TOKEN     optional: fixed admin password from the environment (disables the first-run setup page)
 //   PORT            default 8888
-//   DIRECTORY_URL   default https://world-of-ascension-server.judsonbc.workers.dev
-//   SERVERS_PATH    default auto (probes common list paths); or set an exact path like /servers
-//   DIRECTORY_TOKEN write token for the directory; enables Add/Delete (also accepted as UPSTREAM_TOKEN)
+//   GITHUB_REPO     REQUIRED: the repository that holds the server list, as owner/name (e.g. myuser/woa-servers)
+//   GITHUB_FILE     default servers.json: path of the JSON file inside the repository
+//   GITHUB_BRANCH   default: the repository's default branch
+//   GITHUB_TOKEN    GitHub personal access token (fine-grained, "Contents: Read and write" on that one repository). Enables Add/Delete,
+//                   and is needed to read a private repository (also accepted as DIRECTORY_TOKEN / UPSTREAM_TOKEN)
 //   CACHE_TTL       default 10m. There is NO background polling: the directory is only read when somebody opens the page / API and the cached
 //                   list is older than this (one read at a time), after Add / Delete, or when you press "Refresh now" in /admin.
-//                   0 = read once after start, then only on "Refresh now". Protects the KV free read quota of the directory.
+//                   0 = read once after start, then only on "Refresh now". Keeps the GitHub API request count low.
 //   STALE_AFTER     default 2m  (used only if servers report a last-seen timestamp)
 //   TRUST_PROXY     true behind a reverse proxy (default true on Render): the client IP for login rate limiting comes from X-Forwarded-For
 //   PROBE_STATUS    default true: ask every listed game server for GET /api/status (live players, version, reachable). Set false to trust the directory only
@@ -32,6 +34,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -60,8 +63,9 @@ import (
 
 type Config struct {
 	Port          string
-	DirectoryURL  string
-	ServersPath   string
+	GitHubRepo    string
+	GitHubFile    string
+	GitHubBranch  string
 	UpstreamToken string
 	AdminToken    string
 	AdminFile     string
@@ -100,14 +104,18 @@ func envBool(key string, def bool) bool {
 }
 
 func loadConfig() Config {
-	upstream := os.Getenv("UPSTREAM_TOKEN")
+	upstream := os.Getenv("GITHUB_TOKEN")
 	if upstream == "" {
 		upstream = os.Getenv("DIRECTORY_TOKEN")
 	}
+	if upstream == "" {
+		upstream = os.Getenv("UPSTREAM_TOKEN")
+	}
 	return Config{
 		Port:          env("PORT", "8888"),
-		DirectoryURL:  strings.TrimRight(env("DIRECTORY_URL", "https://world-of-ascension-server.judsonbc.workers.dev"), "/"),
-		ServersPath:   env("SERVERS_PATH", "auto"),
+		GitHubRepo:    strings.Trim(env("GITHUB_REPO", ""), "/ "),
+		GitHubFile:    strings.TrimLeft(env("GITHUB_FILE", "servers.json"), "/"),
+		GitHubBranch:  env("GITHUB_BRANCH", ""),
 		UpstreamToken: upstream,
 		AdminToken:    os.Getenv("ADMIN_TOKEN"),
 		AdminFile:     env("ADMIN_FILE", "admin.json"),
@@ -465,7 +473,6 @@ type Store struct {
 	lastProbe   time.Time
 	lastTry     time.Time  // last attempt, successful or not: a failing directory is not hammered
 	lastError   string
-	foundPath   string
 	writeToken  string
 	pendAdd     map[string]pendingAdd  // roomId -> server just added; shown until the directory list contains it
 	pendDel     map[string]time.Time   // roomId -> when deleted; hidden until the directory list drops it
@@ -525,83 +532,110 @@ func (s *Store) applyPending(items []map[string]any) []map[string]any {
 	return out
 }
 
-// candidatePaths are tried in order when SERVERS_PATH=auto.
-var candidatePaths = []string{
-	"/servers", "/list", "/api/servers", "/api/list", "/rooms", "/api/rooms",
-	"/directory", "/api/directory", "/browse", "/v1/servers", "/servers.json",
+// ---------- GitHub-backed directory ----------
+//
+// The server list is one JSON file in a GitHub repository:  {"servers":[{"roomId":"...","name":"...","region":"...","host":"...","port":7777,"maxPlayers":50}]}
+// Reads and writes go through the GitHub Contents API, so the file is versioned: every Add / Delete is a commit.
+
+func (s *Store) ghURL() string {
+	parts := strings.Split(s.cfg.GitHubFile, "/")
+	for i, p := range parts {
+		parts[i] = url.PathEscape(p)
+	}
+	return "https://api.github.com/repos/" + s.cfg.GitHubRepo + "/contents/" + strings.Join(parts, "/")
 }
 
-func (s *Store) fetchPath(ctx context.Context, path string) ([]map[string]any, error) {
-	u := s.cfg.DirectoryURL + "/" + strings.TrimLeft(path, "/") + "?_=" + strconv.FormatInt(time.Now().UnixNano(), 36) // cache-buster: edge caches must not serve an old list
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
+func (s *Store) ghDo(ctx context.Context, method, rawURL string, body any, tok string) (int, []byte, error) {
+	var rdr io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return 0, nil, err
+		}
+		rdr = bytes.NewReader(b)
 	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Cache-Control", "no-cache")
-	req.Header.Set("Pragma", "no-cache")
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, rdr)
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	req.Header.Set("User-Agent", "woa-server-list/1.0")
+	req.Header.Set("Cache-Control", "no-cache")
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s returned HTTP %d", path, resp.StatusCode)
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 5<<20))
+	return resp.StatusCode, data, nil
+}
+
+// readGitHub returns the server entries and the file's blob sha (needed to update it).
+// A missing file is an error for reads, and an empty list for writes (allowMissing), where the first Add creates it.
+func (s *Store) readGitHub(ctx context.Context, allowMissing bool) ([]map[string]any, string, error) {
+	if s.cfg.GitHubRepo == "" || !strings.Contains(s.cfg.GitHubRepo, "/") {
+		return nil, "", errors.New("GITHUB_REPO is not set (use owner/name, e.g. myuser/woa-servers)")
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 5<<20))
+	u := s.ghURL() + "?_=" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	if s.cfg.GitHubBranch != "" {
+		u += "&ref=" + url.QueryEscape(s.cfg.GitHubBranch)
+	}
+	code, data, err := s.ghDo(ctx, http.MethodGet, u, nil, s.writeTokenValue())
 	if err != nil {
-		return nil, err
+		return nil, "", err
+	}
+	switch {
+	case code == http.StatusOK:
+	case code == http.StatusNotFound && allowMissing:
+		return nil, "", nil
+	case code == http.StatusNotFound:
+		return nil, "", fmt.Errorf("GitHub: %s not found in %s (create it with {\"servers\": []}; a private repository also needs GITHUB_TOKEN)", s.cfg.GitHubFile, s.cfg.GitHubRepo)
+	case code == http.StatusUnauthorized || code == http.StatusForbidden:
+		return nil, "", fmt.Errorf("GitHub rejected the request (HTTP %d): bad token, missing permission, or rate limit. %s", code, snippet(data))
+	default:
+		return nil, "", fmt.Errorf("GitHub returned HTTP %d: %s", code, snippet(data))
+	}
+	var f struct {
+		SHA      string `json:"sha"`
+		Content  string `json:"content"`
+		Encoding string `json:"encoding"`
+	}
+	if err := json.Unmarshal(data, &f); err != nil {
+		return nil, "", fmt.Errorf("GitHub: unexpected reply: %w", err)
+	}
+	if f.Encoding != "base64" {
+		return nil, "", fmt.Errorf("GitHub: %s is not a regular file under 1 MB", s.cfg.GitHubFile)
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.NewReplacer("\n", "", "\r", "").Replace(f.Content))
+	if err != nil {
+		return nil, "", fmt.Errorf("GitHub: bad file encoding: %w", err)
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, f.SHA, nil
 	}
 	var payload any
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil, fmt.Errorf("%s: invalid JSON: %w", path, err)
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, "", fmt.Errorf("%s: invalid JSON: %w", s.cfg.GitHubFile, err)
+	}
+	if m, ok := payload.(map[string]any); ok && len(m) == 0 {
+		return nil, f.SHA, nil
 	}
 	items, err := extractItems(payload)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return nil, "", fmt.Errorf("%s: %w", s.cfg.GitHubFile, err)
 	}
-	return items, nil
+	return items, f.SHA, nil
 }
 
 func (s *Store) Refresh(ctx context.Context) error {
-	var items []map[string]any
-	var err error
-
-	if !strings.EqualFold(s.cfg.ServersPath, "auto") {
-		items, err = s.fetchPath(ctx, s.cfg.ServersPath)
-	} else {
-		s.mu.RLock()
-		known := s.foundPath
-		s.mu.RUnlock()
-
-		if known != "" {
-			items, err = s.fetchPath(ctx, known)
-			if err != nil {
-				s.mu.Lock()
-				s.foundPath = ""
-				s.mu.Unlock()
-			}
-		} else {
-			var tried []string
-			for _, p := range candidatePaths {
-				it, e := s.fetchPath(ctx, p)
-				if e == nil {
-					items, err = it, nil
-					s.mu.Lock()
-					s.foundPath = p
-					s.mu.Unlock()
-					log.Printf("found directory list endpoint: %s", p)
-					break
-				}
-				tried = append(tried, e.Error())
-				err = e
-			}
-			if err != nil {
-				err = fmt.Errorf("no list endpoint found; tried: %s", strings.Join(tried, "; "))
-			}
-		}
-	}
+	items, _, err := s.readGitHub(ctx, false)
 	if err != nil {
 		return s.fail(err)
 	}
@@ -691,7 +725,7 @@ func (s *Store) fail(err error) error {
 	return err
 }
 
-// EnsureFresh is called on every page load / API call: the directory (D1) is read only when the cached list is older than CacheTTL,
+// EnsureFresh is called on every page load / API call: the GitHub file is read only when the cached list is older than CacheTTL,
 // the game servers are asked for live players every time (at most once per ProbeMinGap).
 func (s *Store) EnsureFresh() {
 	s.ensureDirectory()
@@ -780,43 +814,56 @@ func (s *Store) writeTokenValue() string {
 
 func (s *Store) WritesEnabled() bool { return s.writeTokenValue() != "" }
 
-func (s *Store) write(ctx context.Context, method, path string, body any) error {
+// updateGitHub does read-modify-write on the list file and commits the result. It retries when somebody else committed in between.
+func (s *Store) updateGitHub(ctx context.Context, message string, mutate func([]map[string]any) ([]map[string]any, error)) error {
 	tok := s.writeTokenValue()
 	if tok == "" {
-		return errors.New("writes disabled: no directory token set")
+		return errors.New("writes disabled: no GitHub token set")
 	}
-	var rdr io.Reader
-	if body != nil {
-		b, err := json.Marshal(body)
+	for attempt := 0; attempt < 3; attempt++ {
+		items, sha, err := s.readGitHub(ctx, true)
 		if err != nil {
 			return err
 		}
-		rdr = bytes.NewReader(b)
+		items, err = mutate(items)
+		if err != nil {
+			return err
+		}
+		if items == nil {
+			items = []map[string]any{}
+		}
+		out, err := json.MarshalIndent(map[string]any{"servers": items}, "", "  ")
+		if err != nil {
+			return err
+		}
+		body := map[string]any{
+			"message": message,
+			"content": base64.StdEncoding.EncodeToString(append(out, '\n')),
+		}
+		if sha != "" {
+			body["sha"] = sha
+		}
+		if s.cfg.GitHubBranch != "" {
+			body["branch"] = s.cfg.GitHubBranch
+		}
+		code, data, err := s.ghDo(ctx, http.MethodPut, s.ghURL(), body, tok)
+		if err != nil {
+			return err
+		}
+		switch {
+		case code >= 200 && code < 300:
+			return nil
+		case code == http.StatusConflict || code == http.StatusUnprocessableEntity:
+			continue // file changed since we read it: read again and retry
+		case code == http.StatusUnauthorized || code == http.StatusForbidden:
+			return fmt.Errorf("GitHub rejected the token (HTTP %d): it needs Contents read and write on %s. %s", code, s.cfg.GitHubRepo, snippet(data))
+		case code == http.StatusNotFound:
+			return fmt.Errorf("GitHub: repository or branch not found, or the token cannot see %s (HTTP 404)", s.cfg.GitHubRepo)
+		default:
+			return fmt.Errorf("GitHub returned HTTP %d: %s", code, snippet(data))
+		}
 	}
-	req, err := http.NewRequestWithContext(ctx, method, s.cfg.DirectoryURL+path, rdr)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "woa-server-list/1.0")
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	switch {
-	case resp.StatusCode >= 200 && resp.StatusCode < 300:
-		return nil
-	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
-		return fmt.Errorf("directory rejected the token (HTTP %d)", resp.StatusCode)
-	default:
-		return fmt.Errorf("directory returned HTTP %d: %s", resp.StatusCode, snippet(data))
-	}
+	return errors.New("GitHub: the file kept changing while saving, try again")
 }
 
 func (s *Store) AddServer(ctx context.Context, n NewServer) error {
@@ -828,12 +875,21 @@ func (s *Store) AddServer(ctx context.Context, n NewServer) error {
 		"port":       n.Port,
 		"maxPlayers": n.MaxPlayers,
 	}
-	if err := s.write(ctx, http.MethodPost, "/directory", body); err != nil {
+	err := s.updateGitHub(ctx, "Add server "+n.Name, func(items []map[string]any) ([]map[string]any, error) {
+		out := items[:0:0]
+		for _, m := range items {
+			if str(pick(m, "roomId", "room_id", "RoomID", "id")) != n.RoomID {
+				out = append(out, m) // same room id = replace
+			}
+		}
+		return append(out, body), nil
+	})
+	if err != nil {
 		return err
 	}
 	s.mu.Lock()
 	delete(s.pendDel, n.RoomID)
-	raw := map[string]any{} // numbers as float64, exactly like JSON from the directory, so normalize() reads them the same way
+	raw := map[string]any{} // numbers as float64, exactly like JSON read from the file, so normalize() reads them the same way
 	for k, v := range body {
 		raw[k] = v
 	}
@@ -845,7 +901,19 @@ func (s *Store) AddServer(ctx context.Context, n NewServer) error {
 }
 
 func (s *Store) DeleteServer(ctx context.Context, roomID string) error {
-	if err := s.write(ctx, http.MethodDelete, "/directory/"+url.PathEscape(roomID), nil); err != nil {
+	err := s.updateGitHub(ctx, "Remove server "+roomID, func(items []map[string]any) ([]map[string]any, error) {
+		out := items[:0:0]
+		for _, m := range items {
+			if str(pick(m, "roomId", "room_id", "RoomID", "id")) != roomID {
+				out = append(out, m)
+			}
+		}
+		if len(out) == len(items) {
+			return nil, errors.New("that server is not in the GitHub file (already removed?)")
+		}
+		return out, nil
+	})
+	if err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -954,10 +1022,10 @@ var adminTmpl = template.Must(template.New("admin").Parse(`<!doctype html>
 {{if .Msg}}<p class="msg">{{.Msg}}</p>{{end}}
 {{if .Err}}<p class="err">Last directory error: {{.Err}}</p>{{end}}
 <details {{if not .WritesEnabled}}open{{end}}>
-<summary>Directory token (enables Add and Delete)</summary>
+<summary>GitHub token (enables Add and Delete)</summary>
 <p class="sub">{{if .WritesEnabled}}A token is set.{{else}}No token set, so Add and Delete are disabled.{{end}}</p>
 <form method="post" action="/admin/token" class="add">
- <input type="password" name="token" placeholder="Directory token" autocomplete="off" required>
+ <input type="password" name="token" placeholder="GitHub token (ghp_... or github_pat_...)" autocomplete="off" required>
  <label class="sub"><input type="checkbox" name="remember" value="1"> remember on this server (saved in admin.json)</label>
  <button>Save token</button>
 </form>
@@ -974,13 +1042,13 @@ var adminTmpl = template.Must(template.New("admin").Parse(`<!doctype html>
  <input name="maxPlayers" type="number" min="0" placeholder="Max players">
  <button>Add</button>
 </form>
-{{else}}<p class="sub">Save a directory token above to enable Add and Delete.</p>{{end}}
+{{else}}<p class="sub">Save a GitHub token above to enable Add and Delete.</p>{{end}}
 </details>
 <table><thead><tr><th>Name</th><th>Address</th><th>Players</th><th>Region</th><th>Version</th><th>Last seen</th><th>Status</th><th></th></tr></thead><tbody>
 {{range .Servers}}<tr>
 <td>{{.Name}}</td><td>{{if .AddressURL}}<a href="{{.AddressURL}}" target="_blank" rel="noopener noreferrer" style="color:#7aa7ff">{{.AddressShown}}</a>{{else}}{{.AddressShown}}{{end}}</td><td>{{.PlayersLabel}}</td><td>{{.Region}}</td><td>{{.Version}}</td><td>{{.LastSeen}}</td>
 <td>{{if .Online}}<span class="on">online</span>{{else}}<span class="off">offline</span>{{end}}{{if .ProbeErr}} · <span class="sub" title="{{.ProbeErr}}">no live status (hover)</span>{{end}}</td>
-<td>{{if $.WritesEnabled}}<form method="post" action="/admin/delete" onsubmit="return confirm('Delete this server from the directory?')"><input type="hidden" name="id" value="{{.ID}}"><button>Delete</button></form>{{end}}</td>
+<td>{{if $.WritesEnabled}}<form method="post" action="/admin/delete" onsubmit="return confirm('Remove this server from the GitHub list?')"><input type="hidden" name="id" value="{{.ID}}"><button>Delete</button></form>{{end}}</td>
 </tr>{{end}}</tbody></table>
 </body></html>`))
 
@@ -1419,15 +1487,15 @@ func (a *App) handleSetToken(w http.ResponseWriter, r *http.Request) {
 	}
 	tok := strings.TrimSpace(r.FormValue("token"))
 	if tok == "" {
-		a.respond(w, r, http.StatusBadRequest, errors.New("enter a directory token"), "")
+		a.respond(w, r, http.StatusBadRequest, errors.New("enter a GitHub token"), "")
 		return
 	}
 	remember := r.FormValue("remember") == "1"
 	a.store.SetWriteToken(tok)
 	a.auth.SetDirToken(tok, remember)
-	msg := "Directory token saved for this session. Add and Delete are enabled."
+	msg := "GitHub token saved for this session. Add and Delete are enabled."
 	if remember {
-		msg = "Directory token saved and remembered on this server. Add and Delete are enabled."
+		msg = "GitHub token saved and remembered on this server. Add and Delete are enabled."
 	}
 	a.respond(w, r, 0, nil, msg)
 }
@@ -1439,7 +1507,7 @@ func (a *App) handleClearToken(w http.ResponseWriter, r *http.Request) {
 	}
 	a.store.SetWriteToken("")
 	a.auth.SetDirToken("", false)
-	a.respond(w, r, 0, nil, "Directory token removed. Add and Delete are disabled.")
+	a.respond(w, r, 0, nil, "GitHub token removed. Add and Delete are disabled.")
 }
 
 func (a *App) handleAdminPage(w http.ResponseWriter, r *http.Request) {
@@ -1725,7 +1793,10 @@ func main() {
 		_ = srv.Shutdown(shutdownCtx)
 	}()
 
-	log.Printf("listening on :%s, directory=%s%s", cfg.Port, cfg.DirectoryURL, cfg.ServersPath)
+	log.Printf("listening on :%s, directory=github:%s/%s", cfg.Port, cfg.GitHubRepo, cfg.GitHubFile)
+	if cfg.GitHubRepo == "" {
+		log.Printf("WARNING: GITHUB_REPO is not set (owner/name). The server list cannot be loaded until it is.")
+	}
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}

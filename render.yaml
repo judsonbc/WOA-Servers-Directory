@@ -12,13 +12,13 @@ services:
     envVars:
       - key: ADMIN_TOKEN             # the admin password for /admin (Render asks for it when you create the service)
         sync: false
-      - key: DIRECTORY_TOKEN         # write token of the directory (enables Add / Delete). Optional: can also be typed in /admin
+      - key: GITHUB_REPO             # owner/name of the repository that holds servers.json, e.g. myuser/woa-servers
         sync: false
-      - key: DIRECTORY_URL
-        value: https://world-of-ascension-server.judsonbc.workers.dev
-      - key: SERVERS_PATH
-        value: /directory
-      - key: CACHE_TTL            # no background polling: the directory is read only when a visitor opens the page and the list is older than this
+      - key: GITHUB_TOKEN            # fine-grained token, Contents read+write on that repo (enables Add / Delete; also needed if the repo is private)
+        sync: false
+      - key: GITHUB_FILE
+        value: servers.json
+      - key: CACHE_TTL            # no background polling: the GitHub file is read only when a visitor opens the page and the list is older than this
         value: 10m
       - key: STALE_AFTER
         value: 2m

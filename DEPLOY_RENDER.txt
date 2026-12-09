@@ -1,24 +1,41 @@
-DEPLOYING woa-server-list ON RENDER.COM
+DEPLOYING woa-server-list ON RENDER.COM  (server list stored on GitHub)
 
-1. Put the folder in a GitHub/GitLab repository (go.mod, main.go, render.yaml at the top; do NOT commit admin.json: .gitignore covers it).
-2. Render dashboard > New > Blueprint > pick the repository. It reads render.yaml.
-   (Or New > Web Service by hand: Runtime Go, Build  go build -tags netgo -ldflags "-s -w" -o app .   Start  ./app   Health check path  /healthz)
-3. When asked, fill in:
-     ADMIN_TOKEN       the password you will use at /admin (16+ random characters). REQUIRED on Render: the normal
-                       "create password on first run" page only works from localhost, which a hosted server is not.
-     DIRECTORY_TOKEN   the directory's write token (optional; without it Add / Delete are off, the list still works.
-                       You can also paste it later at /admin > Directory token).
-4. Deploy. Public list:  https://<name>.onrender.com/     Admin:  https://<name>.onrender.com/admin   (sign in with ADMIN_TOKEN)
+HOW IT WORKS
+  The server list is a JSON file (servers.json) in a GitHub repository. The list website reads it through the GitHub API,
+  and Add / Delete in /admin commit changes to that file. Every change is a commit, so you get history and can edit the
+  file by hand on github.com too. Cloudflare is no longer used.
+
+1. CREATE THE LIST REPOSITORY (can be the same repo as this code, or a separate one; a separate one is tidier)
+   - Put servers.json (included in this folder) at the top of the repository. Minimal content:   {"servers": []}
+   - Entry format:  {"roomId":"abc123","name":"My Server","region":"EU","host":"play.example.com","port":7777,"maxPlayers":50}
+
+2. CREATE A GITHUB TOKEN (only needed for Add / Delete in /admin, or if the repository is private)
+   GitHub > Settings > Developer settings > Personal access tokens > Fine-grained tokens > Generate
+     Repository access: Only select repositories > the list repository
+     Permissions: Contents = Read and write
+   Copy the token (github_pat_...).
+
+3. PUT THIS CODE IN A REPOSITORY (go.mod, main.go, render.yaml at the top; do NOT commit admin.json: .gitignore covers it).
+
+4. Render dashboard > New > Blueprint > pick that repository. It reads render.yaml. When asked, fill in:
+     ADMIN_TOKEN    the password you will use at /admin (16+ random characters). REQUIRED on Render.
+     GITHUB_REPO    owner/name of the list repository, e.g. myuser/woa-servers
+     GITHUB_TOKEN   the token from step 2 (optional: without it Add / Delete are off; you can also paste it later at /admin)
+   Optional variables: GITHUB_FILE (default servers.json), GITHUB_BRANCH (default: the repo's default branch).
+
+5. Deploy. Public list:  https://<name>.onrender.com/     Admin:  https://<name>.onrender.com/admin   (sign in with ADMIN_TOKEN)
    JSON for other tools: https://<name>.onrender.com/api/servers
-   Render sets PORT by itself; the program already reads it.
 
 FREE PLAN LIMITS
   - The service sleeps after ~15 minutes without visitors; the next visit takes about a minute to wake it. An uptime pinger on /healthz keeps it awake.
-  - The disk is temporary, so a directory token saved with "remember" in /admin is lost on restart: use the DIRECTORY_TOKEN variable instead.
-    The server list itself lives in the directory and is not affected.
+  - The disk is temporary, so a token saved with "remember" in /admin is lost on restart: use the GITHUB_TOKEN variable instead.
+    The server list itself lives on GitHub and is not affected.
 
 GOOD TO KNOW
-  - TRUST_PROXY=true (set automatically on Render) makes the login attempt limiter see each visitor's real IP instead of Render's proxy.
-  - Game servers must be reachable from the internet for the live player count (GET /api/status). A server on a home/LAN address still
-    appears (from the directory) but without live players.
-  - Logs: Render dashboard > Logs. The first lines warn when ADMIN_TOKEN is missing or weak.
+  - Without a token, GitHub allows 60 API reads per hour per IP. With the default CACHE_TTL of 10m that is plenty, but setting GITHUB_TOKEN raises it to 5000.
+  - Game servers no longer register themselves: nothing writes to the list except /admin (or you editing servers.json).
+    If the game's directory.go still sends heartbeats to the old Cloudflare Worker, that no longer does anything. Live status and
+    player counts still come from the list server asking each game server on GET /api/status.
+  - TRUST_PROXY=true (set automatically on Render) makes the login attempt limiter see each visitor's real IP.
+  - Game servers must be reachable from the internet for the live player count. A server on a home/LAN address still appears but without live players.
+  - Logs: Render dashboard > Logs. The first lines warn when ADMIN_TOKEN or GITHUB_REPO is missing.
