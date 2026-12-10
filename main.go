@@ -436,6 +436,31 @@ func probeServer(ctx context.Context, c *http.Client, sv *Server) {
 		return
 	}
 	sv.ProbeErr = lastErr
+	// A server on a PUBLIC address that does not answer /api/status is offline. (Without this, an entry that was never probed successfully since
+	// this list server started, e.g. after a Render restart, kept the "online" default from the directory forever.) A private / LAN address
+	// is not reachable from here, so that says nothing and the directory's own answer stays.
+	if !isPrivateAddr(a) {
+		sv.Online, sv.Live = false, false
+	}
+}
+
+// isPrivateAddr: true for LAN / loopback / link-local addresses and single-label or .local names, which this list server cannot reach anyway.
+func isPrivateAddr(a string) bool {
+	h := a
+	if i := strings.Index(h, "://"); i >= 0 {
+		h = h[i+3:]
+	}
+	if i := strings.IndexAny(h, "/?#"); i >= 0 {
+		h = h[:i]
+	}
+	if hh, _, err := net.SplitHostPort(h); err == nil {
+		h = hh
+	}
+	h = strings.Trim(strings.ToLower(h), "[]")
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified()
+	}
+	return !strings.Contains(h, ".") || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".lan") || strings.HasSuffix(h, ".internal")
 }
 
 // probeAll probes every server at the same time and waits (bounded by the per-probe timeout).
@@ -1044,9 +1069,9 @@ var adminTmpl = template.Must(template.New("admin").Parse(`<!doctype html>
 </form>
 {{else}}<p class="sub">Save a GitHub token above to enable Add and Delete.</p>{{end}}
 </details>
-<table><thead><tr><th>Name</th><th>Address</th><th>Players</th><th>Region</th><th>Version</th><th>Last seen</th><th>Status</th><th></th></tr></thead><tbody>
+<table><thead><tr><th>Name</th><th>Address</th><th>Players</th><th>Region</th><th>Version</th><th>Status</th><th></th></tr></thead><tbody>
 {{range .Servers}}<tr>
-<td>{{.Name}}</td><td>{{if .AddressURL}}<a href="{{.AddressURL}}" target="_blank" rel="noopener noreferrer" style="color:#7aa7ff">{{.AddressShown}}</a>{{else}}{{.AddressShown}}{{end}}</td><td>{{.PlayersLabel}}</td><td>{{.Region}}</td><td>{{.Version}}</td><td>{{.LastSeen}}</td>
+<td>{{.Name}}</td><td>{{if .AddressURL}}<a href="{{.AddressURL}}" target="_blank" rel="noopener noreferrer" style="color:#7aa7ff">{{.AddressShown}}</a>{{else}}{{.AddressShown}}{{end}}</td><td>{{.PlayersLabel}}</td><td>{{.Region}}</td><td>{{.Version}}</td>
 <td>{{if .Online}}<span class="on">online</span>{{else}}<span class="off">offline</span>{{end}}{{if .ProbeErr}} · <span class="sub" title="{{.ProbeErr}}">no live status (hover)</span>{{end}}</td>
 <td>{{if $.WritesEnabled}}<form method="post" action="/admin/delete" onsubmit="return confirm('Remove this server from the GitHub list?')"><input type="hidden" name="id" value="{{.ID}}"><button>Delete</button></form>{{end}}</td>
 </tr>{{end}}</tbody></table>
